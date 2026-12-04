@@ -33,6 +33,6 @@ library HealthLogic {
     }
 
     function isWithinCapacity(uint256 debtValue, uint256 borrowCapacity) internal pure returns (bool) {
-        return (debtValue <= borrowCapacity) ? true : false;
+        return (debtValue <= borrowCapacity);
     }
 }

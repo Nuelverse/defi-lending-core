@@ -81,6 +81,7 @@ describe("LendingPool", function () {
       interestRateModelAddress,
       priceOracleAddress,
       reserveFactor,
+      10,
     );
     poolAddress = await lendingPool.getAddress();
 
@@ -119,6 +120,7 @@ describe("LendingPool", function () {
           await interestRateModel.getAddress(),
           await priceOracle.getAddress(),
           reserveFactor,
+          10,
         ),
       ).to.be.revertedWithCustomError(LendingPool, "ZeroAddress");
     });
@@ -136,6 +138,7 @@ describe("LendingPool", function () {
           await interestRateModel.getAddress(),
           await priceOracle.getAddress(),
           WAD, // 100% reserve factor (invalid)
+          10,
         ),
       ).to.be.revertedWithCustomError(LendingPool, "InvalidReserveFactor");
     });

@@ -10,12 +10,14 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {RUSDC} from "../tokens/RUSDC.sol";
 import {InterestRateModel} from "../interest/InterestRateModel.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {FixedPointMath} from "../libraries/FixedPointMath.sol";
 import {HealthLogic} from "../libraries/HealthLogic.sol";
-import {PriceOracle} from "../oracle/PriceOracle.sol";
 import {CollateralManager} from "./CollateralManager.sol";
+import {ILendingPool} from "../interfaces/ILendingPool.sol";
+import {ICollateralManager} from "../interfaces/ICollateralManager.sol";
 
-contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGuard {
+contract LendingPool is ILendingPool, CollateralManager, Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using FixedPointMath for uint256;
 
@@ -28,19 +30,10 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
     uint256 public supplyIndex;
     uint256 public borrowIndex;
     uint256 public lastUpdateTimestamp;
+    uint256 public immutable borrowMin;
 
     mapping(address => uint256) public userBorrowShares;
     uint256 internal totalBorrowShares;
-
-    // error ZeroAddress();
-    error ZeroMint();
-    error ZeroAmount();
-    error RUSDCAlreadySet(address);
-    error InsufficientBalance();
-    error InsufficientLiquidity();
-    error InvalidReserveFactor();
-    error AssetNotEnabled();
-    error InsufficientCollateralCapacity(uint256, uint256);
 
     event InterestAccrued(
         uint256 supplyIndex,
@@ -50,30 +43,24 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
         uint256 borrowRate,
         uint256 timestamp
     );
-    event SupplyUSDC(address indexed user, uint256 amount, uint256 rUSDCMinted, uint256 supplyIndex);
-    event WithdrawUSDC(address indexed user, uint256 amount, uint256 rUSDCBurned, uint256 supplyIndex);
-    event BorrowUSDC(address indexed user, uint256 amount, uint256 borrowIndex);
-    event RepayUSDC(address indexed user, uint256 amount, uint256 borrowIndex);
 
-    event SupplyCollateral(address indexed user, address indexed collateralAsset, uint256 amount);
-    event WithdrawCollateral(address indexed user, address indexed collateralAsset, uint256 amount);
+    constructor(
+        address _usdc,
+        address _interestRateModel,
+        address _priceOracle,
+        uint256 _reserveFactor,
+        uint256 _borrowMin
+    ) Ownable(msg.sender) CollateralManager(_priceOracle) {
+        if (_usdc == address(0) || _interestRateModel == address(0)) revert ZeroAddress();
+        if (_borrowMin == 0) revert ZeroAmount();
+        if (_reserveFactor >= WAD) revert InvalidReserveFactor();
 
-    constructor(address _usdc, address _interestRateModel, address _priceOracle, uint256 _reserveFactor)
-        Ownable(msg.sender)
-        CollateralManager(_priceOracle)
-    {
-        if (_usdc == address(0) || _interestRateModel == address(0)) {
-            revert ZeroAddress();
-        }
-        if (_reserveFactor >= WAD) {
-            revert InvalidReserveFactor();
-        }
         usdc = IERC20(_usdc);
         interestRateModel = InterestRateModel(_interestRateModel);
-        // priceOracle = PriceOracle(_priceOracle);
         reserveFactor = _reserveFactor;
         supplyIndex = WAD;
         borrowIndex = WAD;
+        borrowMin = _borrowMin * 10 ** 6;
         lastUpdateTimestamp = block.timestamp;
     }
 
@@ -101,14 +88,14 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
             revert ZeroAmount();
         }
         _accrueInterest();
-        uint256 rUSDCToMint = amount.wadDiv(supplyIndex);
-        if (rUSDCToMint == 0) {
+        uint256 sharesMinted = amount.wadDiv(supplyIndex);
+        if (sharesMinted == 0) {
             revert ZeroMint();
         }
         usdc.safeTransferFrom(msg.sender, address(this), amount);
-        rusdc.mint(msg.sender, rUSDCToMint);
+        rusdc.mint(msg.sender, sharesMinted);
 
-        emit SupplyUSDC(msg.sender, amount, rUSDCToMint, supplyIndex);
+        emit SupplyUSDC(msg.sender, amount, sharesMinted, supplyIndex);
     }
 
     function withdraw(uint256 amount) external nonReentrant {
@@ -116,18 +103,18 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
             revert ZeroAmount();
         }
         _accrueInterest();
-        uint256 rUSDCToBurn = amount.wadDivUp(supplyIndex);
-        if (rusdc.balanceOf(msg.sender) < rUSDCToBurn) {
+        uint256 sharesBurned = amount.wadDivUp(supplyIndex);
+        if (rusdc.balanceOf(msg.sender) < sharesBurned) {
             revert InsufficientBalance();
         }
         if (usdc.balanceOf(address(this)) < amount) {
             revert InsufficientLiquidity();
         }
 
-        rusdc.burn(msg.sender, rUSDCToBurn);
+        rusdc.burn(msg.sender, sharesBurned);
         usdc.safeTransfer(msg.sender, amount);
 
-        emit WithdrawUSDC(msg.sender, amount, rUSDCToBurn, supplyIndex);
+        emit WithdrawUSDC(msg.sender, amount, sharesBurned, supplyIndex);
     }
 
     function depositCollateral(address asset, uint256 amount) external {
@@ -143,28 +130,67 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
     function borrow(uint256 amount) external whenNotPaused nonReentrant {
         if (amount == 0) revert ZeroAmount();
         _accrueInterest();
+        if (amount < borrowMin) revert BorrowTooSmall();
 
-        uint256 sharesToMint = amount.wadDivUp(borrowIndex);
-        userBorrowShares[msg.sender] += sharesToMint;
-        totalBorrowShares += sharesToMint;
+        uint256 sharesAdded = amount.wadDivUp(borrowIndex);
+        userBorrowShares[msg.sender] += sharesAdded;
+        totalBorrowShares += sharesAdded;
 
         _requireWithinCapacity(msg.sender);
-
         if (usdc.balanceOf(address(this)) < amount) {
             revert InsufficientLiquidity();
         }
+
         usdc.safeTransfer(msg.sender, amount);
 
-        emit BorrowUSDC(msg.sender, amount, borrowIndex);
+        emit BorrowUSDC(msg.sender, amount, sharesAdded, borrowIndex);
     }
 
-    function repay(uint256 amount) external {}
-
-    function withdrawCollateral(address asset, uint256 amount) external {
+    function repay(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         _accrueInterest();
+
+        uint256 owed = _borrowBalanceOf(msg.sender);
+        if (owed == 0) revert NoDebtToRepay();
+
+        uint256 repayAmount = amount < owed ? amount : owed;
+        uint256 sharesBurned;
+
+        if (repayAmount == owed) {
+            sharesBurned = userBorrowShares[msg.sender];
+        } else {
+            sharesBurned = repayAmount.wadDiv(borrowIndex);
+            if (sharesBurned == 0) revert ZeroSharesToBurn();
+        }
+
+        userBorrowShares[msg.sender] -= sharesBurned;
+        totalBorrowShares -= sharesBurned;
+
+        uint256 remainingDebt = _borrowBalanceOf(msg.sender);
+
+        if (remainingDebt > 0 && remainingDebt < borrowMin) {
+            revert DebtBelowMinimum(remainingDebt, borrowMin);
+        }
+
+        emit RepayUSDC(msg.sender, repayAmount, sharesBurned, borrowIndex);
+        usdc.safeTransferFrom(msg.sender, address(this), repayAmount);
+    }
+
+    function withdrawCollateral(address asset, uint256 amount) external nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        if (amount > _collateralOf(msg.sender, asset)) revert InsufficientBalance();
+        _accrueInterest();
+
+        // this decreases user collateral and also total collateral per the asset
         _decreaseCollateral(msg.sender, asset, amount);
-        // _requireWithinCapacity(msg.sender);
+
+        // only check solvency if user has a debt
+        if (userBorrowShares[msg.sender] > 0) {
+            _requireWithinCapacity(msg.sender);
+        }
+
+        emit WithdrawCollateral(msg.sender, asset, amount);
+        IERC20(asset).safeTransfer(msg.sender, amount);
     }
 
     //////////////////////////
@@ -209,9 +235,9 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
     function getAccountLiquidity(address user)
         public
         view
-        returns (uint256 borrowCapacity, uint256 debtValue, uint256 availableToBorrow)
+        returns (uint256 borrowCapacity, uint256 liquidationAdjustedValue, uint256 debtValue, uint256 availableToBorrow)
     {
-        (borrowCapacity,) = _collateralPower(user);
+        (borrowCapacity, liquidationAdjustedValue) = _collateralPower(user);
         debtValue = HealthLogic.getDebtValue(
             _borrowBalanceOf(user), IERC20Metadata(address(usdc)).decimals(), priceOracle.getPrice(address(usdc))
         );
@@ -240,6 +266,26 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
         return interestRateModel.getBorrowRate(getUtilization());
     }
 
+    function getTotalBorrowBalance() external view returns (uint256) {
+        return _totalBorrowBalance();
+    }
+
+    function getTotalSupplyBalance() external view returns (uint256) {
+        return _totalSupplyBalance();
+    }
+
+    function getCollateralConfig(address asset) external view returns (ICollateralManager.CollateralConfig memory) {
+        return _collateralConfig(asset);
+    }
+
+    function getCollateralConfigLength() external view returns (uint256) {
+        return collateralAssets.length;
+    }
+
+    function getTotalCollateralPerAsset(address asset) external view returns (uint256) {
+        return totalCollateralPerAsset[asset];
+    }
+
     //// Setter Function ////////
 
     function setRUSDC(address _rusdc) external onlyOwner {
@@ -250,5 +296,12 @@ contract LendingPool is CollateralManager, Ownable2Step, Pausable, ReentrancyGua
             revert ZeroAddress();
         }
         rusdc = RUSDC(_rusdc);
+    }
+
+    function setCollateralConfig(address asset, uint256 ltv, uint256 liquidationThreshold, bool enabled)
+        external
+        onlyOwner
+    {
+        _setCollateralConfig(asset, ltv, liquidationThreshold, enabled);
     }
 }

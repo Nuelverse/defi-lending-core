@@ -5,22 +5,23 @@ pragma solidity 0.8.28;
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-import {PriceOracle} from "../oracle/PriceOracle.sol";
+import {IPriceOracle} from "../interfaces/IPriceOracle.sol";
 import {HealthLogic} from "../libraries/HealthLogic.sol";
+import {ICollateralManager} from "../interfaces/ICollateralManager.sol";
 
 abstract contract CollateralManager {
     using SafeERC20 for IERC20;
-    PriceOracle internal priceOracle;
+    IPriceOracle internal priceOracle;
 
     /// @dev -> how much collateral each user deposited
     mapping(address userAddress => mapping(address asset => uint256 balance)) public userCollateralBalance;
     /// @dev total deposited amount of each asset
     mapping(address => uint256) public totalCollateralPerAsset;
     /// @dev configuration for each asset
-    mapping(address => CollateralConfig) public collateralConfigs;
+    mapping(address => ICollateralManager.CollateralConfig) public collateralConfigs;
 
     address[] internal collateralAssets;
-    uint256 constant MAXCOLLATERALLIMIT = 10;
+    uint256 internal constant MAXCOLLATERALLIMIT = 10;
 
     struct CollateralConfig {
         bool isCollateralEnabled;
@@ -38,7 +39,7 @@ abstract contract CollateralManager {
 
     constructor(address _priceOracle) {
         if (_priceOracle == address(0)) revert ZeroAddress();
-        priceOracle = PriceOracle(_priceOracle);
+        priceOracle = IPriceOracle(_priceOracle);
     }
 
     ////////////////////////////
@@ -70,7 +71,7 @@ abstract contract CollateralManager {
             // get the user's balance for each asset
             uint256 assetAmount = userCollateralBalance[user][asset];
             // get the config for each asset
-            CollateralConfig memory config = _collateralConfig(asset);
+            ICollateralManager.CollateralConfig memory config = _collateralConfig(asset);
             // the price for each asset
             uint256 assetPrice = priceOracle.getPrice(asset);
             // usd value for each asset
@@ -116,7 +117,7 @@ abstract contract CollateralManager {
         totalCollateralPerAsset[asset] -= amount;
     }
 
-    function _collateralConfig(address asset) internal view returns (CollateralConfig memory) {
+    function _collateralConfig(address asset) internal view returns (ICollateralManager.CollateralConfig memory) {
         return collateralConfigs[asset];
     }
 
@@ -135,8 +136,8 @@ abstract contract CollateralManager {
         if (liquidationThreshold > 1e18) revert InvalidLiquidationThreshold();
         uint256 length = collateralAssets.length;
 
-        CollateralConfig memory config =
-            CollateralConfig(enabled, ltv, liquidationThreshold, IERC20Metadata(asset).decimals());
+        ICollateralManager.CollateralConfig memory config =
+            ICollateralManager.CollateralConfig(enabled, ltv, liquidationThreshold, IERC20Metadata(asset).decimals());
         for (uint256 i = 0; i < length;) {
             if (asset == collateralAssets[i]) {
                 collateralConfigs[asset] = config;
